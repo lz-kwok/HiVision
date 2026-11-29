@@ -50,10 +50,10 @@ export const GestureHUD: React.FC<GestureHUDProps> = ({
 
   return (
     <div className={`w-[320px] pointer-events-auto select-none transition-all duration-300 ${className}`}>
-      {/* Main Glassmorphism HUD Card */}
-      <div className="w-full rounded-2xl bg-slate-900/80 backdrop-blur-2xl border border-white/10 p-3.5 shadow-[0_16px_40px_rgba(0,0,0,0.6)] text-slate-200 transition-all duration-300">
+      {/* Main Transparent Frosted Glass HUD Card */}
+      <div className="w-full rounded-2xl bg-slate-900/25 backdrop-blur-2xl backdrop-saturate-150 border border-white/20 p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_16px_40px_rgba(0,0,0,0.35)] text-slate-100 [text-shadow:0_1px_2px_rgba(0,0,0,0.45)] transition-all duration-300">
         {/* Header Bar */}
-        <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-700/60">
+        <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/15">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-400">
             <Sparkles className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
             <span>手势识别 / GESTURE HUD</span>

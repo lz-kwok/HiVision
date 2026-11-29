@@ -4,6 +4,8 @@ import { WORLD_CLASSES } from './worldClasses';
 
 // Configure ONNX Runtime to load wasm files locally from /ort-wasm/
 ort.env.wasm.wasmPaths = '/ort-wasm/';
+// Offload Wasm inference to a background Web Worker so the 60fps UI/Canvas thread NEVER blocks!
+ort.env.wasm.proxy = true;
 
 // Check if multi-threading SharedArrayBuffer is supported in current environment
 const isSharedArrayBufferSupported =
@@ -11,7 +13,7 @@ const isSharedArrayBufferSupported =
   crossOriginIsolated &&
   typeof SharedArrayBuffer !== 'undefined';
 ort.env.wasm.numThreads = isSharedArrayBufferSupported
-  ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1))
+  ? Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 4) / 2)))
   : 1;
 
 export const COCO_CLASSES: string[] = [
@@ -42,9 +44,11 @@ export class YoloDetector {
   private offscreenCtx: CanvasRenderingContext2D;
   private inputWidth = 640;
   private inputHeight = 640;
+  private inputBuffer: Float32Array;
   private isInitializing = false;
   private activeBackend: 'webgpu' | 'wasm' | null = null;
-  private activeModelName: string = 'YOLO-World';
+  private activeModelName: string = 'YOLO26';
+  private customClasses: string[] | null = null;
   private lastLatency: number = 0;
   private initError: string | null = null;
 
@@ -53,6 +57,7 @@ export class YoloDetector {
     this.offscreenCanvas.width = this.inputWidth;
     this.offscreenCanvas.height = this.inputHeight;
     this.offscreenCtx = this.offscreenCanvas.getContext('2d', { willReadFrequently: true })!;
+    this.inputBuffer = new Float32Array(3 * this.inputWidth * this.inputHeight);
   }
 
   public isReady(): boolean {
@@ -75,7 +80,18 @@ export class YoloDetector {
     return this.initError;
   }
 
-  public async init(modelPath: string = '/models/yolo_world_s.onnx'): Promise<void> {
+  public getCustomClasses(): string[] | null {
+    return this.customClasses;
+  }
+
+  public async reload(modelPath: string, customClasses?: string[] | null): Promise<void> {
+    this.close();
+    this.isInitializing = false;
+    this.customClasses = customClasses && customClasses.length > 0 ? customClasses : null;
+    await this.init(modelPath);
+  }
+
+  public async init(modelPath: string = '/models/yolo26s.onnx'): Promise<void> {
     if (this.session || this.isInitializing) return;
     this.isInitializing = true;
     this.initError = null;
@@ -92,16 +108,25 @@ export class YoloDetector {
         }
         modelBuffer = await resp.arrayBuffer();
       } catch (fetchErr) {
-        console.warn(`[YOLO] 加载 ${modelPath} 失败，尝试回退加载 /models/yolo11s.onnx:`, fetchErr);
-        loadedPath = '/models/yolo11s.onnx';
-        const respFallback = await fetch('/models/yolo11s.onnx');
+        const fallbackPath = modelPath.includes('yolo26s') ? '/models/yolo26n.onnx' : '/models/yolo11s.onnx';
+        console.warn(`[YOLO] 加载 ${modelPath} 失败，尝试回退加载 ${fallbackPath}:`, fetchErr);
+        loadedPath = fallbackPath;
+        const respFallback = await fetch(fallbackPath);
         if (!respFallback.ok) {
-          throw new Error(`HTTP ${respFallback.status} 无法获取 /models/yolo11s.onnx`);
+          throw new Error(`HTTP ${respFallback.status} 无法获取 ${fallbackPath}`);
         }
         modelBuffer = await respFallback.arrayBuffer();
       }
 
-      this.activeModelName = loadedPath.includes('world') ? 'YOLO-World' : 'YOLO11';
+      if (loadedPath.includes('custom')) {
+        this.activeModelName = 'YOLO26-Custom';
+      } else if (loadedPath.includes('yolo26')) {
+        this.activeModelName = 'YOLO26';
+      } else if (loadedPath.includes('world')) {
+        this.activeModelName = 'YOLO-World';
+      } else {
+        this.activeModelName = 'YOLO11';
+      }
 
       // Attempt WebGPU first for hardware acceleration, fallback to Wasm
       try {
@@ -157,9 +182,12 @@ export class YoloDetector {
     const imgData = this.offscreenCtx.getImageData(0, 0, this.inputWidth, this.inputHeight);
     const { data } = imgData;
 
-    // 2. Prepare CHW Float32Array tensor [1, 3, 640, 640]
+    // 2. Prepare CHW Float32Array tensor [1, 3, 640, 640] (reallocate only if Worker transferred/detached buffer)
     const numPixels = this.inputWidth * this.inputHeight;
-    const float32Array = new Float32Array(3 * numPixels);
+    if (this.inputBuffer.byteLength === 0) {
+      this.inputBuffer = new Float32Array(3 * numPixels);
+    }
+    const float32Array = this.inputBuffer;
 
     const rOffset = 0;
     const gOffset = numPixels;
@@ -188,12 +216,15 @@ export class YoloDetector {
     const numClasses = numChannels - 4;
     const numAnchors = dims[2] || 8400;
 
-    // Determine class vocabulary based on channel count
-    const classList = numClasses === WORLD_CLASSES.length
-      ? WORLD_CLASSES
-      : numClasses === COCO_CLASSES.length
-      ? COCO_CLASSES
-      : WORLD_CLASSES;
+    // Determine class vocabulary based on customClasses or channel count
+    const classList =
+      this.customClasses && this.customClasses.length === numClasses
+        ? this.customClasses
+        : numClasses === WORLD_CLASSES.length
+        ? WORLD_CLASSES
+        : numClasses === COCO_CLASSES.length
+        ? COCO_CLASSES
+        : this.customClasses || WORLD_CLASSES;
 
     const candidates: YoloBox[] = [];
 
@@ -235,19 +266,23 @@ export class YoloDetector {
       }
     }
 
-    // 5. Non-Maximum Suppression (NMS)
+    // 5. Hybrid NMS: strict IoU for same class + class-agnostic suppression (IoU > 0.55)
+    // Prevents drawing two different-class boxes on the exact same physical object
     candidates.sort((a, b) => b.score - a.score);
     const selectedBoxes: YoloBox[] = [];
 
     for (const cand of candidates) {
       let keep = true;
       for (const sel of selectedBoxes) {
+        const iou = this.computeIoU(cand, sel);
         if (cand.classId === sel.classId) {
-          const iou = this.computeIoU(cand, sel);
           if (iou > iouThreshold) {
             keep = false;
             break;
           }
+        } else if (iou > 0.55) {
+          keep = false;
+          break;
         }
       }
       if (keep) {

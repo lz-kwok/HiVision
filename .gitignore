@@ -7,3 +7,10 @@ src-tauri/target
 !docs/*.mp4
 *.wav
 generate_bgm.py
+__pycache__/
+*.py[cod]
+*$py.class
+*.hf-transaction*
+.hf-transaction*
+.hyperframes/
+

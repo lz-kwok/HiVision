@@ -77,17 +77,22 @@ export function useCamera(initialDeviceId?: string): UseCameraResult {
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.onloadedmetadata = () => {
-          if (videoRef.current) {
-            videoRef.current.play().catch(console.error);
-            setVideoDimensions({
-              width: videoRef.current.videoWidth,
-              height: videoRef.current.videoHeight,
-            });
-            setIsStreaming(true);
-          }
+        const videoEl = videoRef.current;
+        const onReady = () => {
+          if (!videoRef.current) return;
+          videoRef.current.play().catch(console.error);
+          setVideoDimensions({
+            width: videoRef.current.videoWidth,
+            height: videoRef.current.videoHeight,
+          });
+          setIsStreaming(true);
         };
+        videoEl.onloadedmetadata = onReady;
+        videoEl.srcObject = stream;
+        videoEl.play().catch(console.error);
+        if (videoEl.readyState >= 1) {
+          onReady();
+        }
       }
 
       // Sync activeDeviceId from actual granted stream track without retriggering

@@ -288,6 +288,9 @@ export interface TrackedObject {
   box: { x: number; y: number; width: number; height: number };
   lastSeen: number;
   hitCount: number;
+  /** Instantaneous velocity (px/ms) for zero-lag 60fps inter-frame prediction */
+  vx?: number;
+  vy?: number;
 }
 
 const OBJECT_CN_MAP: Record<string, string> = {
@@ -449,25 +452,40 @@ export function updateTrackedObjects(
     if (bestMatchIdx >= 0) {
       matchedDetIndices.add(bestMatchIdx);
       const det = validDetections[bestMatchIdx];
+      const dt = Math.max(16, now - item.lastSeen);
+      const rawVx = (det.box.x - item.box.x) / dt;
+      const rawVy = (det.box.y - item.box.y) / dt;
+      const vx = (item.vx ?? 0) * 0.35 + rawVx * 0.65;
+      const vy = (item.vy ?? 0) * 0.35 + rawVy * 0.65;
 
-      // Smooth interpolation (65% previous, 35% new) to eliminate jitter
+      // Adaptive responsiveness: snap 92% immediately when moving, smooth 50% when steady
+      const moveThresh = Math.max(10, Math.min(width, height) * 0.018);
+      const alphaPos = bestDist > moveThresh ? 0.92 : 0.50;
+      const alphaSize = bestDist > moveThresh ? 0.72 : 0.42;
+
       updated.push({
         id: item.id,
         category: det.category,
         score: Math.max(item.score * 0.5, det.score),
         box: {
-          x: item.box.x * 0.65 + det.box.x * 0.35,
-          y: item.box.y * 0.65 + det.box.y * 0.35,
-          width: item.box.width * 0.65 + det.box.width * 0.35,
-          height: item.box.height * 0.65 + det.box.height * 0.35,
+          x: item.box.x * (1 - alphaPos) + det.box.x * alphaPos,
+          y: item.box.y * (1 - alphaPos) + det.box.y * alphaPos,
+          width: item.box.width * (1 - alphaSize) + det.box.width * alphaSize,
+          height: item.box.height * (1 - alphaSize) + det.box.height * alphaSize,
         },
         lastSeen: now,
         hitCount: (item.hitCount || 1) + 1,
+        vx,
+        vy,
       });
     } else {
-      // Keep tracked object alive for up to 550ms if momentarily lost
+      // Keep tracked object alive for up to 550ms if momentarily lost, damping velocity
       if (now - item.lastSeen < 550) {
-        updated.push(item);
+        updated.push({
+          ...item,
+          vx: (item.vx ?? 0) * 0.5,
+          vy: (item.vy ?? 0) * 0.5,
+        });
       }
     }
   }
@@ -487,7 +505,59 @@ export function updateTrackedObjects(
     }
   }
 
-  return updated;
+  // 4. Cross-class overlap deduplication: prevent ghost boxes from a previous class
+  // overlapping a newer/higher-confidence class on the exact same physical object
+  updated.sort((a, b) => {
+    if (b.lastSeen !== a.lastSeen) return b.lastSeen - a.lastSeen;
+    return b.score - a.score;
+  });
+  const deduped: TrackedObject[] = [];
+  for (const cand of updated) {
+    let shadowed = false;
+    for (const kept of deduped) {
+      const x1 = Math.max(cand.box.x, kept.box.x);
+      const y1 = Math.max(cand.box.y, kept.box.y);
+      const x2 = Math.min(cand.box.x + cand.box.width, kept.box.x + kept.box.width);
+      const y2 = Math.min(cand.box.y + cand.box.height, kept.box.y + kept.box.height);
+      const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+      const union = cand.box.width * cand.box.height + kept.box.width * kept.box.height - inter;
+      if (union > 0 && inter / union > 0.5) {
+        shadowed = true;
+        break;
+      }
+    }
+    if (!shadowed) {
+      deduped.push(cand);
+    }
+  }
+
+  return deduped;
+}
+
+export const TARGET_PALETTE: string[] = [
+  '#10B981', // Emerald
+  '#38BDF8', // Sky
+  '#F59E0B', // Amber
+  '#A855F7', // Purple
+  '#EC4899', // Pink
+  '#06B6D4', // Cyan
+  '#84CC16', // Lime
+  '#F97316', // Orange
+  '#6366F1', // Indigo
+  '#14B8A6', // Teal
+  '#EAB308', // Yellow
+  '#F43F5E', // Rose
+];
+
+export function getTargetColor(key: string | number): string {
+  if (typeof key === 'number') {
+    return TARGET_PALETTE[Math.abs(key) % TARGET_PALETTE.length];
+  }
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) | 0;
+  }
+  return TARGET_PALETTE[Math.abs(hash) % TARGET_PALETTE.length];
 }
 
 export function drawDetectedObjects(
@@ -495,7 +565,9 @@ export function drawDetectedObjects(
   trackedObjects: TrackedObject[],
   width: number,
   height: number,
-  mirrored: boolean = false
+  mirrored: boolean = false,
+  _accentColor: string = '#F59E0B',
+  nowMs?: number
 ) {
   if (!trackedObjects || trackedObjects.length === 0) return;
 
@@ -509,14 +581,21 @@ export function drawDetectedObjects(
     // High confidence (>= 0.38) or confirmed (hitCount >= 2) displays immediately
     if (obj.score < 0.38 && (obj.hitCount || 1) < 2) continue;
 
-    const { x, y, width: w, height: h } = obj.box;
-    const color = '#F59E0B'; // Amber neon
+    // Inter-frame velocity extrapolation (up to 75ms) so boxes glide at 60fps between inference ticks
+    const dtLead = nowMs && obj.lastSeen ? Math.max(0, Math.min(75, nowMs - obj.lastSeen)) : 0;
+    const leadX = (obj.vx ?? 0) * dtLead * 0.7;
+    const leadY = (obj.vy ?? 0) * dtLead * 0.7;
+    const x = Math.max(2, Math.min(width - obj.box.width - 2, obj.box.x + leadX));
+    const y = Math.max(2, Math.min(height - obj.box.height - 2, obj.box.y + leadY));
+    const w = obj.box.width;
+    const h = obj.box.height;
+    const color = getTargetColor(obj.id || rawCategory);
     const labelText = `${translateObjectName(rawCategory)} ${Math.round(obj.score * 100)}%`;
 
     // 1. Draw rounded bounding box
     ctx.strokeStyle = color;
     ctx.lineWidth = 2.2;
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+    ctx.fillStyle = `${color}18`;
 
     if (typeof ctx.roundRect === 'function') {
       ctx.beginPath();
@@ -575,6 +654,240 @@ export function drawDetectedObjects(
       ctx.textAlign = 'left';
       ctx.fillText(labelText, badgeX + 9, badgeY + badgeH / 2 + 0.5);
     }
+  }
+
+  ctx.restore();
+}
+
+export interface PointedTarget {
+  /** Normalized [0, 1] in raw unmirrored video space */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  tipX: number;
+  tipY: number;
+  source: 'detected' | 'projected' | 'handheld';
+  matchedLabel?: string;
+  /** Right-hand thumb-index axis caliper for independent W (horizontal) / H (vertical) box sizing */
+  pinchCaliper?: {
+    thumbX: number;
+    thumbY: number;
+    indexX: number;
+    indexY: number;
+    axis?: 'horizontal' | 'vertical';
+    widthPct: number;
+    heightPct: number;
+    locked?: boolean;
+  };
+  sizeLocked?: boolean;
+  statusText?: string;
+  /** Active auto-tracking burst capture progress */
+  autoCapture?: {
+    label: string;
+    collected: number;
+    targetCount: number;
+    isNegative: boolean;
+  };
+}
+
+/**
+ * Draw futuristic crosshair corner-brackets & fingertip laser guide for multimodal
+ * Gesture Pointing + Voice Naming capture.
+ */
+export function drawPointingReticle(
+  ctx: CanvasRenderingContext2D,
+  target: PointedTarget,
+  width: number,
+  height: number,
+  mirrored: boolean = false
+) {
+  const bx = target.x * width;
+  const by = target.y * height;
+  const bw = target.width * width;
+  const bh = target.height * height;
+  const cx = bx + bw / 2;
+  const cy = by + bh / 2;
+  const tx = target.tipX * width;
+  const ty = target.tipY * height;
+
+  const accent = target.autoCapture
+    ? target.autoCapture.isNegative
+      ? '#F43F5E'
+      : '#10B981'
+    : target.source === 'handheld'
+    ? '#22D3EE'
+    : target.source === 'detected'
+    ? '#00F0FF'
+    : '#38BDF8';
+
+  ctx.save();
+
+  // 1. Soft laser guide line from index fingertip to locked target center
+  ctx.beginPath();
+  ctx.setLineDash([5, 5]);
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(cx, cy);
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.65)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 2. Translucent lock fill + dashed border
+  ctx.fillStyle = 'rgba(0, 240, 255, 0.08)';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([6, 4]);
+  ctx.strokeRect(bx, by, bw, bh);
+  ctx.setLineDash([]);
+
+  // 3. Bold glowing corner brackets
+  const corner = Math.max(12, Math.min(24, Math.min(bw, bh) * 0.25));
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  // Top-left
+  ctx.moveTo(bx, by + corner);
+  ctx.lineTo(bx, by);
+  ctx.lineTo(bx + corner, by);
+  // Top-right
+  ctx.moveTo(bx + bw - corner, by);
+  ctx.lineTo(bx + bw, by);
+  ctx.lineTo(bx + bw, by + corner);
+  // Bottom-left
+  ctx.moveTo(bx, by + bh - corner);
+  ctx.lineTo(bx, by + bh);
+  ctx.lineTo(bx + corner, by + bh);
+  // Bottom-right
+  ctx.moveTo(bx + bw - corner, by + bh);
+  ctx.lineTo(bx + bw, by + bh);
+  ctx.lineTo(bx + bw, by + bh - corner);
+  ctx.stroke();
+
+  // 3.5 Draw Left-Hand 2D Horizontal (W) & Vertical (H) Axis Caliper HUD if active
+  if (target.pinchCaliper) {
+    const p = target.pinchCaliper;
+    const ptx = p.thumbX * width;
+    const pty = p.thumbY * height;
+    const pix = p.indexX * width;
+    const piy = p.indexY * height;
+    const midX = (ptx + pix) / 2;
+    const midY = (pty + piy) / 2;
+
+    // Right-angle X (width) & Y (height) caliper projections
+    ctx.beginPath();
+    ctx.setLineDash([4, 3]);
+    ctx.moveTo(ptx, pty);
+    ctx.lineTo(pix, pty); // Horizontal W axis
+    ctx.lineTo(pix, piy); // Vertical H axis
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.75)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Direct diagonal connecting thumb & index
+    ctx.beginPath();
+    ctx.moveTo(ptx, pty);
+    ctx.lineTo(pix, piy);
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Caliper endpoint dots
+    for (const [ex, ey] of [
+      [ptx, pty],
+      [pix, piy],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(ex, ey, 5, 0, Math.PI * 2);
+      ctx.fillStyle = '#FBBF24';
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // 2D axis chip next to midpoint
+    const axisBadge = p.axis === 'horizontal' ? '↔️水平' : p.axis === 'vertical' ? '↕️垂直' : '🤏';
+    const chipText = p.locked
+      ? `🔒 ${axisBadge}已锁 ${p.widthPct}%×${p.heightPct}%`
+      : `${axisBadge} 宽${p.widthPct}% × 高${p.heightPct}%`;
+    ctx.font = '700 11px system-ui, sans-serif';
+    const cw = ctx.measureText ? ctx.measureText(chipText).width + 16 : 108;
+    const ch = 22;
+    const cxChip = Math.max(4, Math.min(midX - cw / 2, width - cw - 4));
+    const cyChip = Math.max(4, midY - ch - 8);
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 1.2;
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(cxChip, cyChip, cw, ch, 11);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillRect(cxChip, cyChip, cw, ch);
+      ctx.strokeRect(cxChip, cyChip, cw, ch);
+    }
+
+    ctx.fillStyle = '#FDE68A';
+    ctx.textBaseline = 'middle';
+    if (mirrored) {
+      ctx.save();
+      ctx.translate(cxChip + cw / 2, cyChip + ch / 2);
+      ctx.scale(-1, 1);
+      ctx.textAlign = 'center';
+      ctx.fillText(chipText, 0, 0.5);
+      ctx.restore();
+    } else {
+      ctx.textAlign = 'center';
+      ctx.fillText(chipText, cxChip + cw / 2, cyChip + ch / 2 + 0.5);
+    }
+  }
+
+  // 4. Floating HUD prompt pill (handles mirror flip cleanly)
+  const promptText = target.autoCapture
+    ? `🔴 自动跟踪采集 [${target.autoCapture.isNegative ? '非 ' : ''}${target.autoCapture.label}] ${target.autoCapture.collected}/${target.autoCapture.targetCount} · 缓慢转动`
+    : target.statusText
+    ? target.statusText
+    : target.sizeLocked
+    ? `🔒 尺寸已锁定 · 伸右手食指移动框 · 说「这是XX」`
+    : `🎯 伸右手食指移动框 · 拇指+食指调宽高 · 说「这是XX」`;
+  ctx.font = '600 12px system-ui, sans-serif';
+  const tw = ctx.measureText ? ctx.measureText(promptText).width : 190;
+  const pillW = tw + 18;
+  const pillH = 24;
+  const pillX = Math.max(6, Math.min(cx - pillW / 2, width - pillW - 6));
+  const pillY = Math.max(6, by - pillH - 8);
+
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.5;
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(pillX, pillY, pillW, pillH, 12);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillRect(pillX, pillY, pillW, pillH);
+    ctx.strokeRect(pillX, pillY, pillW, pillH);
+  }
+
+  ctx.fillStyle = '#E0F2FE';
+  ctx.textBaseline = 'middle';
+  if (mirrored) {
+    ctx.save();
+    ctx.translate(pillX + pillW / 2, pillY + pillH / 2);
+    ctx.scale(-1, 1);
+    ctx.textAlign = 'center';
+    ctx.fillText(promptText, 0, 0.5);
+    ctx.restore();
+  } else {
+    ctx.textAlign = 'center';
+    ctx.fillText(promptText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
   }
 
   ctx.restore();

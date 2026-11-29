@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "trainer": "powershell -ExecutionPolicy Bypass -File trainer/start_trainer.ps1"
   },
   "dependencies": {
     "@mediapipe/tasks-audio": "^1.2.3",
