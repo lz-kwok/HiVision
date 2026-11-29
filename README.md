@@ -117,35 +117,35 @@
 ```mermaid
 flowchart TD
     subgraph Client["EasyVision 桌面客户端 (Tauri 2 + React 18)"]
-        Cam[摄像头采集 60FPS] --> Canvas[离屏渲染与画布合成]
-        Cam --> MP[Google MediaPipe 视觉引擎]
-        Cam --> ONNX[ONNX Runtime Web (WebGPU)]
+        Cam["摄像头采集 (60 FPS)"] --> Canvas["离屏渲染与画布合成"]
+        Cam --> MP["Google MediaPipe 视觉引擎"]
+        Cam --> ONNX["ONNX Runtime Web (WebGPU)"]
         
-        MP --> Hand[21点手势骨骼 & 空间标定手势识别]
-        MP --> Face[478点面部网格与五官气泡]
+        MP --> Hand["21 点手势骨骼 & 空间标定手势识别"]
+        MP --> Face["478 点面部网格与五官气泡"]
         
-        ONNX --> Arena[竞技场推理: YOLO26 / RF-DETR]
-        Hand --> GestureCtrl[卡尺开合调大小 / 食指平移拖拽框]
+        ONNX --> Arena["竞技场推理: YOLO26 / RF-DETR"]
+        Hand --> GestureCtrl["卡尺开合调大小 / 食指平移拖拽框"]
         
-        Voice[麦克风输入] --> ASR_Switch{Web Speech API 可用?}
-        ASR_Switch -- 是 --> OnlineASR[在线即时语音识别]
-        ASR_Switch -- 否 --> WavEnc[前端 16kHz WAV 编码器]
-        WavEnc --> OfflineASR[本地 Faster-Whisper 兜底]
+        Voice["麦克风输入"] --> ASR_Switch{"Web Speech API 可用?"}
+        ASR_Switch -->|"是"| OnlineASR["在线即时语音识别"]
+        ASR_Switch -->|"否"| WavEnc["前端 16kHz WAV 编码器"]
+        WavEnc --> OfflineASR["本地 Faster-Whisper 兜底"]
         
-        GestureCtrl --> BoundingBox[候选目标种子框]
+        GestureCtrl --> BoundingBox["候选目标种子框"]
     end
 
     subgraph Server["本地自进化训练引擎 (Python 3.11 Daemon :8765)"]
-        BoundingBox -- 1. 初始化追踪 --> SOT_Init["/api/tracker/init"]
-        Cam -- 2. 二进制 JPEG 视频帧 (<10ms) --> SOT_Update["/api/tracker/update (BGR+HSV 亚像素拟合)"]
-        SOT_Update -- 3. 高精度位置反馈 --> BoundingBox
-        SOT_Update -- 4. 自动抓拍样本集 --> Dataset[本地样本集存储与增强]
+        BoundingBox -->|"1. 初始化追踪"| SOT_Init["/api/tracker/init"]
+        Cam -->|"2. 二进制 JPEG 视频帧 (时延低于 10ms)"| SOT_Update["/api/tracker/update (BGR+HSV 亚像素拟合)"]
+        SOT_Update -->|"3. 高精度位置反馈"| BoundingBox
+        SOT_Update -->|"4. 自动抓拍样本集"| Dataset["本地样本集存储与增强"]
         
-        Dataset --> FineTune[YOLO26 迁移学习增量微调]
-        FineTune --> ExportONNX[导出 yolo26n_custom.onnx]
+        Dataset --> FineTune["YOLO26 迁移学习增量微调"]
+        FineTune --> ExportONNX["导出 yolo26n_custom.onnx"]
     end
 
-    ExportONNX -- 5. 零重启热重载通知 --> ONNX
+    ExportONNX -->|"5. 零重启热重载通知"| ONNX
 ```
 
 ---
