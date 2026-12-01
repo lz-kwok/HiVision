@@ -7,6 +7,7 @@ import { RightControlPanel } from './components/RightControlPanel';
 import { GestureHUD } from './components/GestureHUD';
 import { TranscriberPanel } from './components/TranscriberPanel';
 import { AnnotationModal, CapturedFrameData } from './components/AnnotationModal';
+import { StaticCounterModal } from './components/StaticCounterModal';
 import { FaceRenderMode } from './utils/drawing';
 import { parseVoiceLabelCommand } from './utils/voiceCommandParser';
 import { Sparkles, Cpu, Trophy, RotateCcw } from 'lucide-react';
@@ -41,6 +42,7 @@ export default function App() {
 
   // Built-in Annotation & YOLO26n Fine-tuning Studio state
   const [annotationOpen, setAnnotationOpen] = useState(false);
+  const [staticCounterOpen, setStaticCounterOpen] = useState(false);
   const [capturedFrame, setCapturedFrame] = useState<CapturedFrameData | null>(null);
 
   // Live Model Arena Scoreboard (persisted in localStorage)
@@ -164,6 +166,10 @@ export default function App() {
     const snap = captureSnapshot();
     setCapturedFrame(snap);
     setAnnotationOpen(true);
+  }, [captureSnapshot]);
+
+  const handleCaptureStaticFrame = useCallback(() => {
+    return captureSnapshot()?.imageBase64 ?? null;
   }, [captureSnapshot]);
 
   const handleQuickSaveWithArena = useCallback(
@@ -452,6 +458,7 @@ export default function App() {
             objectSensitivity={objectSensitivity}
             onChangeObjectSensitivity={(mode) => setObjectSensitivity(mode)}
             onOpenAnnotationStudio={handleOpenAnnotationStudio}
+            onOpenStaticCounter={() => setStaticCounterOpen(true)}
             isUsingCustomYolo26={isUsingCustomYolo26}
             enableVoicePointCapture={enableVoicePointCapture}
             onToggleVoicePointCapture={handleToggleVoicePointCapture}
@@ -500,6 +507,7 @@ export default function App() {
             objectSensitivity={objectSensitivity}
             onChangeObjectSensitivity={(mode) => setObjectSensitivity(mode)}
             onOpenAnnotationStudio={handleOpenAnnotationStudio}
+            onOpenStaticCounter={() => setStaticCounterOpen(true)}
             isUsingCustomYolo26={isUsingCustomYolo26}
             enableVoicePointCapture={enableVoicePointCapture}
             onToggleVoicePointCapture={handleToggleVoicePointCapture}
@@ -522,6 +530,17 @@ export default function App() {
         onModelHotReload={hotReloadCustomYolo26}
         onRestoreOfficial={restoreOfficialYolo26}
         isUsingCustomModel={isUsingCustomYolo26}
+      />
+
+      {/* Static Image One-Shot Visual Matching & Counting Modal */}
+      <StaticCounterModal
+        open={staticCounterOpen}
+        onClose={() => setStaticCounterOpen(false)}
+        onCaptureCameraFrame={handleCaptureStaticFrame}
+        onModelHotReload={hotReloadCustomYolo26}
+        onImportedToDataset={(cname, count) =>
+          showVoiceToast(true, `✅ 已将 ${count} 个「${cname}」样本导入微调样本集`)
+        }
       />
     </div>
   );

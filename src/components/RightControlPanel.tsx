@@ -15,6 +15,7 @@ import {
   Gauge,
   Columns2,
   ScanSearch,
+  Crosshair,
   Pointer,
 } from 'lucide-react';
 import { CameraDeviceInfo } from '../hooks/useCamera';
@@ -49,6 +50,7 @@ export interface RightControlPanelProps {
   objectSensitivity: 'high' | 'medium' | 'low';
   onChangeObjectSensitivity: (mode: 'high' | 'medium' | 'low') => void;
   onOpenAnnotationStudio?: () => void;
+  onOpenStaticCounter?: () => void;
   isUsingCustomYolo26?: boolean;
   enableVoicePointCapture?: boolean;
   onToggleVoicePointCapture?: () => void;
@@ -123,6 +125,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   objectSensitivity,
   onChangeObjectSensitivity,
   onOpenAnnotationStudio,
+  onOpenStaticCounter,
   isUsingCustomYolo26 = false,
   enableVoicePointCapture = false,
   onToggleVoicePointCapture,
@@ -189,6 +192,17 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
             >
               <ScanSearch className="w-3.5 h-3.5 text-emerald-300" />
               <span>{isUsingCustomYolo26 ? '标定微调 (微调版)' : '抓拍标定 & 微调'}</span>
+            </button>
+          )}
+
+          {onOpenStaticCounter && (
+            <button
+              onClick={onOpenStaticCounter}
+              title="上传静态图片/粘贴截图/定格镜头，框选 1 个目标即可自动识别同类并计数"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-xl bg-gradient-to-r from-amber-500/20 to-emerald-500/25 hover:from-amber-500/35 hover:to-emerald-500/35 border border-amber-400/45 text-amber-100 text-xs font-semibold transition-all"
+            >
+              <Crosshair className="w-3.5 h-3.5 text-amber-300" />
+              <span>静态图计数</span>
             </button>
           )}
 
@@ -462,6 +476,20 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                         <span>
                           {isUsingCustomYolo26 ? '标定与微调 (已加载微调版)' : '抓拍标定 & 本地微调 YOLO26n'}
                         </span>
+                      </button>
+                    )}
+
+                    {/* Open Static Image Visual Matching & Counting Studio */}
+                    {onOpenStaticCounter && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenStaticCounter();
+                        }}
+                        className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-gradient-to-r from-amber-500/20 to-emerald-500/25 hover:from-amber-500/35 hover:to-emerald-500/35 border border-amber-400/45 text-amber-100 text-[11px] font-semibold transition-all"
+                      >
+                        <Crosshair className="w-3.5 h-3.5 text-amber-300" />
+                        <span>静态图框选识别 & 计数</span>
                       </button>
                     )}
 

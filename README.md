@@ -95,6 +95,14 @@
 - 界面全面拥抱 VisionOS 风格的高级半透明磨砂毛玻璃材质（`backdrop-blur-md`）；
 - 屏幕右侧浮动控制面板、底部竞技场多模型切换 Dock、右上角手势识别状态 HUD 与实时训练遥测终端（`TRAINER TELEMETRY`）和谐共生，信息层次分明且不遮挡主视频流。
 
+### 7. 🔍 静态图单框分割计数与端侧模型蒸馏飞轮 (Static Visual Counter & Cut-Paste Distillation)
+- **单框即搜与高精度实例分割**：支持上传本地图片、`Ctrl+V` 粘贴截图或一键抓取摄像头定格帧。仅需框选 1 个目标，后端 **SAM 2.1 Tiny + 2×2 重叠切片 FastSAM + DINOv2 掩码池化密集特征** 引擎即可自动匹配并分割全图同类目标，实时输出像素级分割掩码、编号框、中心计数点与总数 HUD。
+- **高抗干扰特征算法**：融合 `INTER_AREA` 核心内部特征池化、**6×6×6 联合 3D CIE Lab 色彩与明度签名**、**自动双通道背景原型对比抑制**以及 **Mask-IoU + Box-IoU 双重 NMS**，有效抑制背景网格与异形干扰。
+- **交互式精修与全能导出**：支持 0ms 实时相似度阈值滑块、补画 `+正样本` 覆盖多姿态、点击误检框 `×` 剔除 `-负样本`，并支持导出带分割掩码的 PNG 标注图与 JSON 盘点报告。
+- **SAM 掩码 Cut-Paste 裂变 → 60 FPS 端侧蒸馏**：
+  - 点击 **「掩码裂变 40 张 + 蒸馏 YOLO26」**，系统自动利用 SAM 2.1 分割掩码抠取羽化前景并执行 Telea 背景修复（Inpainting），在本地裂变合成 40 张随机旋转、缩放、光照扰动与防重叠遮挡的合成训练集；
+  - 自动触发 YOLO26n 增量微调并 **0 重启热重载** 至主界面 WebGPU 引擎，直接将静态图零样本识别能力蒸馏为 **60 FPS 实时视频流检测模型**。
+
 ---
 
 ## 🛠️ 技术栈与架构
@@ -233,9 +241,10 @@ mediapipe-desktop/
 ├── src/
 │   ├── components/                   # React UI 组件
 │   │   ├── CameraView.tsx            # 核心视频流捕获、离屏渲染与分屏竞技场
-│   │   ├── RightControlPanel.tsx     # 悬浮磨砂玻璃综合控制台与微调工作台入
+│   │   ├── RightControlPanel.tsx     # 悬浮磨砂玻璃综合控制台与微调工作台入口
 │   │   ├── GestureHUD.tsx            # 右上角手势识别状态与历史记录面板
 │   │   ├── AnnotationModal.tsx       # 自进化微调工作台弹窗（画廊、抓拍、训练遥测）
+│   │   ├── StaticCounterModal.tsx    # 静态图单框分割计数与 Cut-Paste 蒸馏工作室
 │   │   └── FloatingPill.tsx          # 底部多模型竞技场快捷切换胶囊
 │   ├── hooks/                        # 业务逻辑与状态驱动 Hooks
 │   │   ├── useCamera.ts              # 硬件摄像头枚举、动态开流与镜像管理
@@ -255,8 +264,10 @@ mediapipe-desktop/
 │   ├── Cargo.toml                    # Rust 依赖声明
 │   ├── tauri.conf.json               # 客户端窗口尺寸、CSP 与系统权限声明
 │   └── src/lib.rs                    # Rust 后台进程监控与系统接口
-├── trainer/                          # Python 本地自进化训练与多目标跟踪服务
-│   ├── server.py                     # SOT 亚像素追踪、YOLO26 MOT 追踪、增量训练与 Whisper 服务端
+├── trainer/                          # Python 本地自进化训练、静态图分割匹配与跟踪服务
+│   ├── server.py                     # SOT/MOT 追踪、静态图匹配蒸馏接口、增量训练与 Whisper 服务
+│   ├── static_matcher.py             # SAM 2.1 + FastSAM + DINOv2 掩码池化与背景对比抑制匹配引擎
+│   ├── cutpaste_synthesizer.py       # SAM 掩码羽化抠图、Telea 背景修复与 Cut-Paste 合成增广引擎
 │   └── start_trainer.ps1             # 独立隔离运行环境一键启动脚本
 ├── package.json                      # 项目前端依赖与 NPM Scripts
 ├── vite.config.ts                    # Vite 6 构建配置与训练服务自愈插件
@@ -278,6 +289,7 @@ mediapipe-desktop/
 | **🏷️ 多色目标框** | 开启目标识别跟随标牌 | 多目标专属配色框，支持中英文双语名称对照与置信度跟随 |
 | **⚔️ 竞技场模式** | 开启左右分屏双模型 PK | 左侧主检测器 vs 右侧对比模型（FPS 与时延同台对比） |
 | **🔬 微调工作台** | 打开自进化微调工作室窗口 | 启动种子框追踪、批量样本抓拍、一键增量训练 |
+| **🎯 静态图计数** | 打开静态图视觉匹配与计数窗口 | 单框触发 SAM 2.1 分割计数、阈值精修与 Cut-Paste 蒸馏 |
 | **🎙️ 语音控制** | 开启实时音频监听与指令解析 | 语音触发拍照、开始/停止追踪、切换模型引擎 |
 
 ### 2. 隔空手势标定技巧 (Gesture Controls)
@@ -299,6 +311,7 @@ mediapipe-desktop/
 - **Self-Evolving Loop**: Bounding-box selection $\to$ automated motion burst capture $\to$ on-device fine-tuning $\to$ zero-restart hot-reloading within 60 seconds.
 - **Dual-Mode Gesture Controller**: Caliper pinch resizing and single-finger displacement drag with 1-second auto-lock and seamless hand handoff.
 - **Offline Whisper Fallback**: Web Speech API with seamless failover to local `faster-whisper-base` via a pure-frontend 16kHz WAV streaming encoder.
+- **Static Visual Counter & Mask-Driven Distillation**: One-shot instance segmentation & counting (`SAM 2.1 Tiny` + `2×2 Tiled FastSAM` + `DINOv2` interior mask-pooled matching + `3D CIE Lab` & background contrastive suppression), featuring interactive +/- exemplar refinement and one-click **SAM Mask Cut-Paste synthesis** that distills a single static photo into a 60 FPS hot-reloaded `YOLO26n` edge detector.
 - **VisionOS Glassmorphism**: Sleek frosted-glass floating docks, gesture HUDs, and live telemetry consoles.
 
 ---

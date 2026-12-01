@@ -64,6 +64,19 @@ mot_model = None
 mot_model_key = None
 mot_active_tracker = "ocsort.yaml"
 
+static_matcher_lock = threading.Lock()
+static_matcher_instance = None
+
+
+def get_static_matcher():
+    global static_matcher_instance
+    with static_matcher_lock:
+        if static_matcher_instance is None:
+            from static_matcher import StaticVisualMatcher
+
+            static_matcher_instance = StaticVisualMatcher(str(CACHE_ROOT))
+        return static_matcher_instance
+
 
 def _get_mot_yolo_model(reset_predictor: bool = False):
     global mot_model, mot_model_key
@@ -1349,6 +1362,200 @@ class TrainerHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 emit_log("ERR", "MOT", f"YOLO26 MOT 跟踪异常: {exc}")
                 self._send_json({"ok": False, "tracks": [], "error": str(exc)}, 500)
+            return
+
+        if path == "/api/static/match":
+            img_b64 = body.get("imageBase64", "")
+            pos_raw = body.get("positiveBoxes") or []
+            neg_raw = body.get("negativeBoxes") or []
+            min_floor = float(body.get("minScoreFloor", 0.35))
+            high_precision = bool(body.get("highPrecision", True))
+            if not img_b64 or not pos_raw:
+                self._send_json({"ok": False, "error": "缺少静态图或正样本框"}, 400)
+                return
+            try:
+                frame = _decode_b64_bgr(img_b64)
+                if frame is None:
+                    self._send_json({"ok": False, "error": "图像解码失败"}, 400)
+                    return
+
+                def _to_xyxy(items):
+                    out = []
+                    for it in items:
+                        x = max(0.0, min(1.0, float(it.get("x", 0))))
+                        y = max(0.0, min(1.0, float(it.get("y", 0))))
+                        w = max(0.005, min(1.0 - x, float(it.get("width", 0))))
+                        h = max(0.005, min(1.0 - y, float(it.get("height", 0))))
+                        out.append((x, y, x + w, y + h))
+                    return out
+
+                pos_xyxy = _to_xyxy(pos_raw)
+                neg_xyxy = _to_xyxy(neg_raw)
+                matcher = get_static_matcher()
+                res = matcher.match(
+                    frame,
+                    pos_xyxy,
+                    neg_xyxy,
+                    min_score_floor=min_floor,
+                    high_precision=high_precision,
+                )
+                if not res.get("ok"):
+                    self._send_json(res, 400)
+                    return
+
+                # Convert x1,y1,x2,y2 back to EasyVision {x,y,width,height}
+                formatted = []
+                for c in res.get("candidates", []):
+                    x1 = float(c["x1"])
+                    y1 = float(c["y1"])
+                    x2 = float(c["x2"])
+                    y2 = float(c["y2"])
+                    formatted.append({
+                        "id": c["id"],
+                        "x": x1,
+                        "y": y1,
+                        "width": max(0.005, x2 - x1),
+                        "height": max(0.005, y2 - y1),
+                        "score": c["score"],
+                        "source": c.get("source", "sam2_peak"),
+                        "isExemplar": bool(c.get("isExemplar", False)),
+                        "polygon": c.get("polygon", []),
+                    })
+
+                emit_log(
+                    "OK",
+                    "STATIC",
+                    f"静态图分割匹配完成: 掩码提案 {res.get('proposalCount', 0)} · 返回 {len(formatted)} (prepare {res.get('prepareMs')}ms, match {res.get('matchMs')}ms)",
+                )
+                self._send_json({
+                    "ok": True,
+                    "imageId": res.get("imageId"),
+                    "candidates": formatted,
+                    "exemplarPolygons": res.get("exemplarPolygons", []),
+                    "proposalCount": res.get("proposalCount", 0),
+                    "prepareMs": res.get("prepareMs", 0),
+                    "matchMs": res.get("matchMs", 0),
+                })
+            except Exception as exc:
+                emit_log("ERR", "STATIC", f"静态图视觉匹配失败: {exc}")
+                self._send_json({"ok": False, "error": f"静态图视觉匹配失败: {exc}"}, 500)
+            return
+
+        if path == "/api/static/synthesize_distill":
+            img_b64 = body.get("imageBase64", "")
+            boxes_in = body.get("boxes") or []
+            cname = str(body.get("className", "")).strip()
+            synth_count = max(10, min(120, int(body.get("synthCount", 40))))
+            auto_train = bool(body.get("autoTrain", True))
+            epochs = max(5, min(60, int(body.get("epochs", 15))))
+            if not img_b64 or not boxes_in or not cname:
+                self._send_json({"ok": False, "error": "缺少图片、目标框或类别名称"}, 400)
+                return
+
+            try:
+                import cv2
+                from cutpaste_synthesizer import synthesize_cutpaste_dataset
+
+                t0 = time.time()
+                frame = _decode_b64_bgr(img_b64)
+                if frame is None:
+                    self._send_json({"ok": False, "error": "图像解码失败"}, 400)
+                    return
+
+                # Sample up to 6 negative/existing backgrounds from dataset for extra scene diversity
+                extra_bgs = []
+                meta = load_meta()
+                neg_sids = [sid for sid, m in meta.items() if m.get("isNegativeSample")]
+                random.shuffle(neg_sids)
+                for nsid in neg_sids[:6]:
+                    p = IMAGES_DIR / f"{nsid}.jpg"
+                    if p.exists():
+                        bg = cv2.imread(str(p))
+                        if bg is not None:
+                            extra_bgs.append(bg)
+
+                synth_items = synthesize_cutpaste_dataset(
+                    frame,
+                    boxes_in,
+                    class_name=cname,
+                    count=synth_count,
+                    extra_bgs=extra_bgs,
+                    out_size=640,
+                )
+                if not synth_items:
+                    self._send_json({"ok": False, "error": "未能从目标框提取有效掩码切片"}, 400)
+                    return
+
+                classes = load_classes()
+                if cname not in classes:
+                    classes.append(cname)
+                save_classes(classes)
+                cid = classes.index(cname)
+
+                def _write_record(bgr_img, box_list):
+                    ok_enc, buf = cv2.imencode(".jpg", bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    if not ok_enc:
+                        return None
+                    sid = f"synth_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+                    (IMAGES_DIR / f"{sid}.jpg").write_bytes(buf.tobytes())
+                    yl = []
+                    cb = []
+                    for b in box_list:
+                        x = max(0.0, min(1.0, float(b["x"])))
+                        y = max(0.0, min(1.0, float(b["y"])))
+                        w = max(0.005, min(1.0 - x, float(b["width"])))
+                        h = max(0.005, min(1.0 - y, float(b["height"])))
+                        cb.append({"className": cname, "x": x, "y": y, "width": w, "height": h, "isNegative": False})
+                        yl.append(f"{cid} {x + w / 2.0:.6f} {y + h / 2.0:.6f} {w:.6f} {h:.6f}")
+                    (LABELS_DIR / f"{sid}.txt").write_text("\n".join(yl) + "\n", encoding="utf-8")
+                    meta[sid] = {"boxes": cb, "isNegativeSample": False, "timestamp": int(time.time() * 1000)}
+                    return sid
+
+                saved_ids = []
+                # 1. Save original static frame too
+                orig_id = _write_record(frame, boxes_in)
+                if orig_id:
+                    saved_ids.append(orig_id)
+                # 2. Save all Cut-Paste synthetic frames
+                for s_bgr, s_boxes in synth_items:
+                    sid = _write_record(s_bgr, s_boxes)
+                    if sid:
+                        saved_ids.append(sid)
+
+                save_meta(meta)
+                total_cnt = len(list(IMAGES_DIR.glob("*.jpg")))
+                synth_ms = round((time.time() - t0) * 1000, 1)
+                emit_log(
+                    "OK",
+                    "DISTILL",
+                    f"SAM 掩码 Cut-Paste 裂变完成: [{cname}] 合成 {len(saved_ids)} 张 ({synth_ms}ms) · 样本库总计 {total_cnt}",
+                )
+
+                training_started = False
+                if auto_train:
+                    with state_lock:
+                        busy = training_state["status"] in ("training", "exporting")
+                    if not busy:
+                        t = threading.Thread(
+                            target=run_yolo26_training,
+                            args=(epochs, 10, 640, True, "incremental"),
+                            daemon=True,
+                        )
+                        t.start()
+                        training_started = True
+                        emit_log("TRAIN", "DISTILL", f"已自动触发 YOLO26n 端侧蒸馏微调 (epochs={epochs}, freeze=10)")
+
+                self._send_json({
+                    "ok": True,
+                    "className": cname,
+                    "synthesizedCount": len(saved_ids),
+                    "sampleCount": total_cnt,
+                    "synthMs": synth_ms,
+                    "trainingStarted": training_started,
+                })
+            except Exception as exc:
+                emit_log("ERR", "DISTILL", f"掩码裂变合成失败: {exc}")
+                self._send_json({"ok": False, "error": f"掩码裂变合成失败: {exc}"}, 500)
             return
 
         if path == "/api/samples":
